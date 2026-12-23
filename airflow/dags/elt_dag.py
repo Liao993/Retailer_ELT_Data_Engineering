@@ -1,64 +1,38 @@
 from datetime import datetime, timedelta
-from airflow import DAG
-from docker.types import Mount # type: ignore
-from airflow.operators.python_operators import PythonOperator # type: ignore
-from airflow.operators.bash import BashOperator # type: ignore
-from airflow.operators.docker import DockerOperator # type: ignore
-import subprocess
 
+from airflow import DAG
+from airflow.operators.bash import BashOperator
 
 default_args = {
-  'owner': 'airflow',
-  'depands_on_past': False,
-  'email_on_failure': False,
-  'email_on_retry': False,
+    'owner': 'airflow',
+    'depends_on_past': False,
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 1,
+    'retry_delay': timedelta(minutes=1),
 }
 
-script_path = '/opt/airflow/elt_script/elt_script.py'
+with DAG(
+    'elt_and_dbt',
+    default_args=default_args,
+    description='Copy the source database, then build and test the dbt models',
+    start_date=datetime(2023, 10, 28),
+    schedule='@daily',
+    catchup=False,
+) as dag:
 
-def run_elt_script(path):
-  result = subprocess.run(['python', path],
-                          capture_output=True, text=True)
-  
-  if result.returncode != 0:
-    raise Exception(f"Script with Error: {result.stderr}")
-  else:
-    print(result.stdout)
+    copy_database = BashOperator(
+        task_id='run_elt_script',
+        bash_command='python /opt/airflow/elt_script/elt_script.py',
+    )
 
+    # "dbt build" runs each model and then its tests
+    dbt_build = BashOperator(
+        task_id='dbt_build',
+        bash_command=(
+            '/home/airflow/dbt-venv/bin/dbt build '
+            '--project-dir /opt/dbt --profiles-dir /opt/dbt'
+        ),
+    )
 
-dag = DAG(
-  'elt_and_dbt',
-  default_args=default_args,
-  description='An ELT workflow with dbt',
-  start_date = datetime(2023, 10, 28),
-  catchup=False,
-)
-
-
-task1 = PythonOperator(
-  task_id="run_elt_script",
-  python_callable=run_elt_script(script_path),
-  dag=dag
-)
-
-task2 = DockerOperator(
-  task_id="dbt_run",
-  image='ghcr.io/dbt-labs/dbt-postgres:latest',
-  command=[
-    "run",
-    "--profiles-dir",
-    "/root",
-    "--project-dir",
-    "/dbt"
-  ],
-  auto_remove=True,
-  docker_url='unix://var/run/docker.sock',
-  network_mode='bridge',
-  mount=[
-    Mount(source='/Users/liaohungen/projects/Data/DE/ELT/src/custom_postgres_dbt', target='/dbt', type='bind'),
-    Mount(source='/Users/liaohungen/.dbt', target='/root', type='bind')
-  ],
-  dag=dag
-)
-
-task1 >> task2
+    copy_database >> dbt_build
