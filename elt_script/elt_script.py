@@ -1,98 +1,73 @@
-import subprocess
-import time
-from pathlib import Path
-import os
-from dotenv import load_dotenv # type: ignore
+"""Copy the source Postgres database into the destination database.
 
-# Get Environment Variable
-dotenv_path = Path(__file__).resolve().parent.parent / ".env"
-load_dotenv(dotenv_path)
+Settings come from environment variables. Any failure stops the script with a
+non-zero exit code, so Docker Compose and Airflow do not carry on with dbt.
+"""
+import os
+import subprocess
+import tempfile
+import time
+
+
+def database_config(prefix, default_host):
+    """Read the connection settings for one database, e.g. SOURCE_DB."""
+    return {
+        "host": os.getenv(f"{prefix}_HOST", default_host),
+        "dbname": os.environ[f"{prefix}_DB"],
+        "user": os.environ[f"{prefix}_USER"],
+        "password": os.environ[f"{prefix}_PASSWORD"],
+    }
+
 
 def wait_for_postgres(host, max_retries=5, delay_seconds=5):
-    """Wait for PostgreSQL to become available."""
-    retries = 0
-    while retries < max_retries:
-        try:
-            result = subprocess.run(
-                ["pg_isready", "-h", host], check=True, capture_output=True, text=True)
-            if "accepting connections" in result.stdout:
-                print("Successfully connected to PostgreSQL!")
-                return True
-        except subprocess.CalledProcessError as e:
-            print(f"Error connecting to PostgreSQL: {e}")
-            retries += 1
-            print(
-                f"Retrying in {delay_seconds} seconds... (Attempt {retries}/{max_retries})")
-            time.sleep(delay_seconds)
-    print("Max retries reached. Exiting.")
-    return False
+    """Wait until PostgreSQL accepts connections, or raise after the last try."""
+    for attempt in range(1, max_retries + 1):
+        if subprocess.run(["pg_isready", "-h", host]).returncode == 0:
+            return
+        print(f"{host} is not ready (attempt {attempt}/{max_retries})")
+        time.sleep(delay_seconds)
+    raise RuntimeError(f"{host} did not become ready")
 
 
-# Use the function before running the ELT process
-if not wait_for_postgres(host="source_postgres_container"):
-    exit(1)
-
-print("Starting ELT script...")
-
-source_config = {
-    "dbname": os.getenv("SOURCE_DB"),
-    "user": os.getenv("SOURCE_USER"),
-    "password": os.getenv("SOURCE_PASSWORD"),
-    "host": "source_postgres_container",
-}
-
-destination_config = {
-    "dbname": os.getenv("DESTINATION_DB"),
-    "user": os.getenv("DESTINATION_USER"),
-    "password": os.getenv("DESTINATION_PASSWORD"),
-    "host": "destination_postgres_container",
-}
-
-print(f"Source DB: {source_config['dbname']}")
-print(f"Destination DB: {destination_config['dbname']}")
-print(f"Source use: {source_config['user']}")
-print(f"Destination user: {destination_config['user']}")
-print(f"Source password: {source_config['password']}")
-print(f"Destination password: {destination_config['password']}")
-
-# Use pg_dump to dump the source database to a SQL file
-dump_command = [
-    'pg_dump',
-    '-h', source_config['host'],
-    '-U', source_config['user'],
-    '-d', source_config['dbname'],
-    '-f', 'data_dump.sql',
-    '-w'  # Do not prompt for password
-]
-
-# Set the PGPASSWORD environment variable to avoid password prompt
-subprocess_env = dict(PGPASSWORD=source_config['password'])
-
-# Execute the dump command
-try:
-    result = subprocess.run(dump_command, env=subprocess_env, check=True, capture_output=True, text=True)
-    print("pg_dump output:", result.stdout)
-except subprocess.CalledProcessError as e:
-    print("pg_dump error:", e.stderr)
-
-# Use psql to load the dumped SQL file into the destination database
-load_command = [
-    'psql',
-    '-h', destination_config['host'],
-    '-U', destination_config['user'],
-    '-d', destination_config['dbname'],
-    '-a', '-f', 'data_dump.sql'
-]
-
-# Set the PGPASSWORD environment variable for the destination database
-subprocess_env = dict(PGPASSWORD=destination_config['password'])
-
-# Execute the load command
-try:
-    result = subprocess.run(load_command, env=subprocess_env, check=True, capture_output=True, text=True)
-    print("psql output:", result.stdout)
-except subprocess.CalledProcessError as e:
-    print("psql error:", e.stderr)
+def run_postgres_tool(command, config):
+    """Run pg_dump or psql. The password goes through the environment, not the log."""
+    subprocess.run(
+        [
+            *command,
+            "-h", config["host"],
+            "-U", config["user"],
+            "-d", config["dbname"],
+            "-w",  # Never prompt for a password
+        ],
+        env={**os.environ, "PGPASSWORD": config["password"]},
+        check=True,
+    )
 
 
-print("Ending ELT script...")
+def main():
+    source = database_config("SOURCE", "source_postgres_container")
+    destination = database_config("DESTINATION", "destination_postgres_container")
+
+    for config in (source, destination):
+        wait_for_postgres(config["host"])
+
+    print(f"Copying {source['dbname']} to {destination['dbname']}")
+    with tempfile.TemporaryDirectory() as folder:
+        dump_file = os.path.join(folder, "data_dump.sql")
+
+        # --clean replaces existing tables, so the script can run every day.
+        # --no-owner lets the two databases use different users.
+        run_postgres_tool(
+            ["pg_dump", "--clean", "--if-exists", "--no-owner", "--no-privileges", "-f", dump_file],
+            source,
+        )
+        # One transaction: a failed load leaves the previous data in place.
+        run_postgres_tool(
+            ["psql", "--quiet", "--single-transaction", "-v", "ON_ERROR_STOP=1", "-f", dump_file],
+            destination,
+        )
+    print("Copy finished")
+
+
+if __name__ == "__main__":
+    main()

@@ -2,3 +2,5 @@
 .DS_Store
 /dbt-env
 start.sh
+logs/
+__pycache__/

@@ -1,7 +1,34 @@
+# Settings shared by the three Airflow containers
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  networks:
+    - elt_network
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://${AIRFLOW_USER}:${AIRFLOW_PASSWORD}@airflow_postgres/${AIRFLOW_DB}"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_SECRET_KEY}"
+    SOURCE_DB: "${SOURCE_DB}"
+    SOURCE_USER: "${SOURCE_USER}"
+    SOURCE_PASSWORD: "${SOURCE_PASSWORD}"
+    DESTINATION_DB: "${DESTINATION_DB}"
+    DESTINATION_USER: "${DESTINATION_USER}"
+    DESTINATION_PASSWORD: "${DESTINATION_PASSWORD}"
+    # The dbt folder is mounted read-only, so dbt writes its files elsewhere
+    DBT_TARGET_PATH: /tmp/dbt/target
+    DBT_LOG_PATH: /tmp/dbt/logs
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./elt_script:/opt/airflow/elt_script:ro
+    - ./custom_postgres_dbt:/opt/dbt:ro
+    - airflow_logs:/opt/airflow/logs
+
 services:
   source_postgres:
     container_name: source_postgres_container
-    image: postgres:15
+    image: postgres:17
     ports:
       - "5433:5432"
     networks:
@@ -12,10 +39,16 @@ services:
       POSTGRES_PASSWORD: "${SOURCE_PASSWORD}"
     volumes:
       - ./source_db_init/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      # -h localhost skips the temporary server that runs during initialisation
+      test: ["CMD-SHELL", "pg_isready -h localhost -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   destination_postgres:
     container_name: destination_postgres_container
-    image: postgres:15
+    image: postgres:17
     ports:
       - "5434:5432"
     networks:
@@ -24,6 +57,12 @@ services:
       POSTGRES_DB: "${DESTINATION_DB}"
       POSTGRES_USER: "${DESTINATION_USER}"
       POSTGRES_PASSWORD: "${DESTINATION_PASSWORD}"
+    healthcheck:
+      # -h localhost skips the temporary server that runs during initialisation
+      test: ["CMD-SHELL", "pg_isready -h localhost -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   pgadmin:
     container_name: pgadmin_container
@@ -41,110 +80,102 @@ services:
 
   elt_script:
     build:
-      context: ./elt_script # Directory containing the Dockerfile and elt_script.py
-      dockerfile: Dockerfile # Name of the Dockerfile, if it's something other than "Dockerfile", specify here
-    command: ["python", "elt_script.py"]
+      context: ./elt_script
     container_name: elt_script_container
     environment:
       SOURCE_DB: "${SOURCE_DB}"
       SOURCE_USER: "${SOURCE_USER}"
       SOURCE_PASSWORD: "${SOURCE_PASSWORD}"
-      DESTINATION_DB: "${DESTINATION_DB}" # Add this line
-      DESTINATION_USER: "${DESTINATION_USER}" # Add this line
-      DESTINATION_PASSWORD: "${DESTINATION_PASSWORD}" # Add this line
+      DESTINATION_DB: "${DESTINATION_DB}"
+      DESTINATION_USER: "${DESTINATION_USER}"
+      DESTINATION_PASSWORD: "${DESTINATION_PASSWORD}"
     depends_on:
-      - source_postgres
-      - destination_postgres
+      source_postgres:
+        condition: service_healthy
+      destination_postgres:
+        condition: service_healthy
     networks:
       - elt_network
 
-  dbt_server:
-    image: ghcr.io/dbt-labs/dbt-postgres:latest
+  dbt:
+    image: ghcr.io/dbt-labs/dbt-postgres:1.9.0
     container_name: dbt_container
-    command:
-      ["run", "--profiles-dir", "/root", "--project-dir", "/dbt"]
-      # run: This tells dbt to execute all the models in your project.
-    #--profiles-dir /root: dbt will look for the profiles.yml file inside the /root directory (mapped to your local ~/.dbt directory).
-    #--project-dir /dbt: dbt will look for the dbt_project.yml and models inside the /dbt directory (mapped to your local ./custom_postgres_dbt directory).
+    # "build" runs each model and then its tests
+    command: ["build", "--project-dir", "/dbt", "--profiles-dir", "/dbt"]
     networks:
       - elt_network
     volumes:
-      - ./custom_postgres_dbt:/dbt #Maps your dbt project folder (custom_postgres_dbt) to /dbt inside the container.
-      - ~/.dbt:/root #Maps your local .dbt folder (where profiles.yml is stored) to /root inside the container.
+      - ./custom_postgres_dbt:/dbt
     depends_on:
-      - elt_script
+      elt_script:
+        condition: service_completed_successfully
     environment:
-      DBT_PROFILE: "${DBT_PROFILE}"
-      DBT_TARGET: "${DBT_TARGET}"
+      DESTINATION_DB: "${DESTINATION_DB}"
+      DESTINATION_USER: "${DESTINATION_USER}"
+      DESTINATION_PASSWORD: "${DESTINATION_PASSWORD}"
 
+  # Airflow is optional. Start it with: docker compose --profile airflow up -d
   airflow_postgres:
-    image: postgres:latest
+    image: postgres:17
+    profiles: ["airflow"]
     networks:
       - elt_network
     environment:
       POSTGRES_DB: "${AIRFLOW_DB}"
       POSTGRES_USER: "${AIRFLOW_USER}"
       POSTGRES_PASSWORD: "${AIRFLOW_PASSWORD}"
+    volumes:
+      - airflow_db:/var/lib/postgresql/data
+    healthcheck:
+      # -h localhost skips the temporary server that runs during initialisation
+      test: ["CMD-SHELL", "pg_isready -h localhost -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
-  init-airflow:
-    image: apache/airflow:latest
-    depends_on:
-      - airflow_postgres
-    networks:
-      - elt_network
+  init_airflow:
+    <<: *airflow-common
+    profiles: ["airflow"]
     environment:
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "${AIRFLOW_CONN}"
-    env_file:
-      - .env
-    command: >
-      bash -c "${AIRFLOW_DB_INIT} && ${AIRFLOW_USER_CREATE}"
+      <<: *airflow-env
+      ADMIN_USER: "${AIRFLOW_ADMIN_USER}"
+      ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD}"
+    depends_on:
+      airflow_postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >
+        airflow db migrate &&
+        airflow users create --username "$$ADMIN_USER" --password "$$ADMIN_PASSWORD"
+        --firstname Admin --lastname User --role Admin --email admin@example.com
 
   webserver:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    user: root
+    <<: *airflow-common
+    profiles: ["airflow"]
     depends_on:
-      - airflow_postgres
-    networks:
-      - elt_network
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./airflow/dags:/opt/airflow/dags
-      - ./elt_script:/opt/airflow/elt_script
-      - ./custom_postgres_dbt:/opt/dbt
-      - ~/.dbt:/root/.dbt
-      - /var/run/docker.sock:/var/run/docker.sock
-    env_file:
-      - .env
+      init_airflow:
+        condition: service_completed_successfully
     ports:
       - "${AIRFLOW_WEB_SERVER_PORT}:8080"
     command: webserver
 
   scheduler:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    user: root
+    <<: *airflow-common
+    profiles: ["airflow"]
     depends_on:
-      - airflow_postgres
-    networks:
-      - elt_network
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./airflow/dags:/opt/airflow/dags
-        - ./elt_script:/opt/airflow/elt_script
-      - ./custom_postgres_dbt:/opt/dbt
-      - ~/.dbt:/root/.dbt
-      - /var/run/docker.sock:/var/run/docker.sock
-    env_file:
-      - .env
-    ports:
-      - "${AIRFLOW_WEB_SERVER_PORT}:8080"
+      init_airflow:
+        condition: service_completed_successfully
+      source_postgres:
+        condition: service_healthy
+      destination_postgres:
+        condition: service_healthy
     command: scheduler
 
 networks:
   elt_network:
     driver: bridge
+
+volumes:
+  airflow_db:
+  airflow_logs:

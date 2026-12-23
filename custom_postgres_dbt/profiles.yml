@@ -1,0 +1,13 @@
+# Connection settings come from the environment, so this file is safe to commit.
+custom_postgres_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('DESTINATION_HOST', 'destination_postgres_container') }}"
+      port: "{{ env_var('DESTINATION_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('DESTINATION_DB') }}"
+      user: "{{ env_var('DESTINATION_USER') }}"
+      password: "{{ env_var('DESTINATION_PASSWORD') }}"
+      schema: analytics  # keeps dbt's tables apart from the raw copy in "public"
+      threads: 1
